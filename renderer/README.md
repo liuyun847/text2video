@@ -1,26 +1,31 @@
-# renderer —— Remotion 渲染端(原独立仓库 `remotion-video`,已并入 text2video)
+# renderer：text2video 的 Remotion 渲染端
 
-按一份 `render.json`(version 1)清单,把「音轨 + 透明字幕视频 + 素材 + 标注」合成成片。
-本目录是 [text2video](../README.md) 仓库内的渲染端,与 `src/`、`tests/` 同级:
-上游 Python 侧只负责**产出清单和素材文件**,这里只负责**按清单出片**,两侧唯一接口就是清单。
+按一份 `render.json` 清单，把音轨、透明（带 alpha 通道）字幕视频、素材片段和标注框叠成 MP4 成片，也能按指定帧导出 PNG 静帧。
 
-- 命令行入口两个:直接 `node render.mjs ...`(本节),或在上层仓库 `uv run text2video render --manifest <清单>`
-  (薄壳,自动定位 node 与本目录,见 [总 README 的「出片:render」](../README.md#出片render))
-- 目录内的相对路径约定(`public/`、`work-tmp/`、`out/`、`examples/`)一律**以本目录为根**;
-  `render.mjs` 用 `import.meta.url` 定位自己,所以从哪个 cwd 调用都一致
-- Remotion **4.0.538** / React **19.2.0** / TypeScript **5.9**(版本对齐 `cmd-lesson/video`,只抄渲染侧)
-- Composition id 固定 `TextVideo`;宽高 / fps / 时长**全部由清单决定**(走 `calculateMetadata`)
-- 字幕不由 Remotion 画:Python 侧用 ASS 烧成**带 alpha 的视频**,这里只当透明视频层叠加
+本目录是 [text2video](../README.md) 仓库内的渲染端，和 `src/`、`tests/` 同级。上游 Python 生产端只负责**产出清单和素材文件**，这里只负责**按清单出片**，两侧唯一接口就是清单。
+
+按任务选入口：
+
+- 已经有 text2video 产出的清单、只想出片：看[接 text2video 产物](#12-接-text2video-产物端到端)，在仓库根目录用 `uv run text2video render ...` 最省事。
+- 只想试试本目录能否渲染自带的样例，或要改组件、查契约：从下面的快速开始和 §2 开始看。
+
+本目录里的相对路径（`public/`、`work-tmp/`、`out/`、`examples/`）都以 `renderer/` 为根。直接运行 `node render.mjs` 时，它的路径参数和默认值也按 `renderer/` 解析；脚本用 `import.meta.url` 定位自己，所以不依赖你从哪个目录调用。
 
 ## 1. 快速开始
 
+### 1.1 单独渲染自带样例
+
+需要 Node.js 和 npm。在仓库根目录执行：
+
 ```powershell
-cd C:\Users\MLTZ\Desktop\code\working\text2video\renderer
-npm ci --registry=https://registry.npmmirror.com        # 首次/删了 node_modules 后;实测 22 s / 258 包
+cd renderer
+npm ci --registry=https://registry.npmmirror.com        # 首次或删了 node_modules 后；实测 22 s / 258 包
 node examples/make-assets.mjs                          # 造自测素材 + 两份清单样例
 node render.mjs --manifest examples/manifest.json --out out/demo.mp4
 node render.mjs --manifest examples/manifest.json --stills 0,120,300
 ```
+
+上面的 `node` 命令和下面的表格都假定当前在 `renderer/` 目录；`--stills` 只导静帧，不出视频。
 
 | 命令 | 作用 |
 | --- | --- |
@@ -34,35 +39,31 @@ node render.mjs --manifest examples/manifest.json --stills 0,120,300
 
 `render.mjs` 还能用:`--concurrency 4`、`--crf 18`、`--browser <路径>`、`--id TextVideo`。
 
-### 接 text2video 产物(端到端)
+### 1.2 接 text2video 产物(端到端)
 
-上游 [text2video](../README.md)(同仓库 `src/`)产清单 + 中间件,本目录只负责出片。
-推荐在上层仓库根用 Python 子命令(自动定位 node 与本目录,不用先 cd):
+下面的清单和中间件由上游 [text2video](../README.md)（同仓库 `src/`）生成，示例把它们放在仓库根目录的 `out/` 下。已有文案时，先在仓库根目录生成它们，再交给渲染端；推荐用 Python 子命令，它会自动定位 node 与本目录，不用先 cd。Python、FFmpeg 的准备见[总 README 的快速开始](../README.md#快速开始)；`text2video render` 的各参数见[总 README 的「出片:render」](../README.md#出片render)。
 
 ```powershell
-cd C:\Users\MLTZ\Desktop\code\working\text2video
-
-# 1) 文本 → 中间件:{base}.audio.mp3 / {base}.subs.webm / {base}.material/ / {base}.render.json
+# 1) 文本 → 中间件：{base}.audio.mp3 / {base}.subs.webm / {base}.material/ / {base}.render.json
 uv run text2video produce --file examples/sample.txt --out out\sample
 
-# 2) 清单 → 成片(等价于下面那条 node 命令)
+# 2) 清单 → 成片（等价于下面直接跑 node 的命令）
 uv run text2video render --manifest out\sample.render.json --out out\sample.mp4
 
-# 2') 只出静帧先看画面(整片很慢,出帧只要一次 bundle)
+# 2') 只出静帧先看画面：不用等整片渲染，会快很多
 uv run text2video render --manifest out\sample.render.json --stills 120,720,1380 --stills-dir out\check
 ```
 
-注意两边的相对路径基准不同:`text2video render` 的 `--manifest/--out/--stills-dir` 按**当前目录**解析;
-本目录里直接跑 `node render.mjs` 时,这些参数和它自己的默认值(`out/demo.mp4`)都按**本目录**解析。
+注意两边的相对路径基准不同：`text2video render` 的 `--manifest`/`--out`/`--stills-dir` 按**当前目录**解析；在本目录里直接跑 `node render.mjs` 时，这些参数和它自己的默认值（`out/demo.mp4`）都按**本目录**（`renderer/`）解析。
 
 ```powershell
-# 直接跑 node(在本目录内)——效果与上面 text2video render 相同
-cd C:\Users\MLTZ\Desktop\code\working\text2video\renderer
+# 也可以直接跑 node：在仓库根目录先进入 renderer/，效果与上面 text2video render 相同
+cd renderer
 node render.mjs --manifest ..\out\sample.render.json --out out\sample.mp4
 node render.mjs --manifest ..\out\sample.render.json --stills 120 --stills-dir out\check
 ```
 
-实测(本机,Edge + concurrency 4):1080²@60 / 1450 帧 ≈ **140 s**;1920×1080@60 / 2681 帧 ≈ **4.5 min**。
+实测（本机，Edge + concurrency 4）：1080²@60 / 1450 帧 ≈ **140 s**；1920×1080@60 / 2681 帧 ≈ **4.5 min**。
 
 ## 2. 清单契约(render.json,version 1,冻结)
 
@@ -120,7 +121,7 @@ v4 起它自己会对路径逐段做 `encodeURIComponent`。所以清单里的�
 但**不要在文件名里用** `#` `?` `&` —— 它们会被编码成 `%23` 等,`staticFile()` 会警告"你似乎传了已编码路径",
 属于已知易踩区,建议上游产文件名时避开。
 
-渲染真正用的 props 会写到 `out/<成片名>.props.json`(静帧模式写 `out/<清单名>.props.json`),可直接给 Studio:
+渲染真正用的 props（传给 Remotion 组件的输入参数）会写到 `out/<成片名>.props.json`(静帧模式写 `out/<清单名>.props.json`),可直接给 Studio:
 
 ```powershell
 node render.mjs --manifest examples/manifest.json --stills 0 --stills-dir out/dryrun
@@ -131,6 +132,10 @@ npx remotion studio src/index.ts --props=out/manifest.props.json
 > 单独跑 `npm run studio` 时用的是内置空白清单(纯色底、无音轨/字幕/素材),只是看组件用。
 
 ## 4. 层结构(自底向上)
+
+渲染端固定使用 Remotion **4.0.538** / React **19.2.0** / TypeScript **5.9**。Remotion 的合成(Composition)id 固定为 `TextVideo`；宽高、fps、时长全部由清单通过 `calculateMetadata` 决定。渲染前 Remotion 会先把组件打包(bundle)一次，再交给浏览器逐帧渲染。字幕不由 Remotion 绘制：Python 侧用 ASS 烧成带 alpha 的视频，这里只当透明视频层叠加。
+
+下面是从底到顶的层序：
 
 ```
 Background            纯色 或 图片(cover)
@@ -162,7 +167,7 @@ ffmpeg -y -f lavfi -i "color=c=black:s=1080x1080:r=60:d=24.168" `
 
 另有一个只影响自测的坑:ffmpeg **原生** VP9 解码器不读 alpha,验证时必须 `-c:v libvpx-vp9`。
 
-## 6. 本机坑(照做就行)
+## 6. 运行环境与常见问题
 
 1. **`TEMP`/`TMP` 必须在 `require("@remotion/*")` 之前指到项目内 `work-tmp/`**。
    Remotion 自带 ffmpeg 写 `%TEMP%\react-motion-render*\pre-encode.mp4` 会被拒(`Permission denied`),
@@ -200,7 +205,7 @@ text2video/                     ← 仓库根
     package.json / tsconfig.json / package-lock.json
     public/                     静态资源根(run/ 为渲染时生成)
     out/                        成片、静帧、*.props.json、probe/ 证据图
-    work-tmp/                   Remotion bundle 与临时文件(运行期生成)
+    work-tmp/                   Remotion 打包(bundle)与临时文件(运行期生成)
     README-验收.md              本渲染端自身的验收记录
 ```
 
@@ -228,12 +233,12 @@ text2video/                     ← 仓库根
 - `fade` 只按段内边界线性插值,没有 ffmpeg `fade` 的 "段长一半" 自动钳制;上游给超长淡入时会表现成整段半透明。
 - 素材里的视频不做 `in/out` 裁剪(契约里没有这两个字段),需要裁剪请上游预切。
 - 未做"渲染前逐帧抽检字幕对位"的自动比对;alpha 验证脚本只覆盖透明链路。
-- 60 fps × 1080² 的渲染成本约为 30 fps 的 2 倍;1450 帧实测耗时见 §9。
+- 60 fps × 1080² 的渲染成本约为 30 fps 的 2 倍;1450 帧实测耗时见 §1 快速开始。
 
-## 9. 验收记录
+## 9. 验收记录与沿革
 
-- `README-验收.md`:渲染端自身的验收(出片 / 静帧 / 清单决定宽高 fps / alpha),命令原文与 ffprobe 输出。
-- 并入 text2video 仓库后的搬迁验证(2026-11-03):在本目录对 `../out/produce_sample.render.json`
-  出静帧 `--stills 120` 成功(1080×1080、字幕逐字点亮正常),`node_modules` 随目录同盘搬移后直接可用、无需重装。
-- 与 `text2video` 真实产物的端到端联调(两条成片、新旧对照图、视频素材/BGM/背景图专项):
-  见工作区 `.dsh\.project\text2video-remotion-联调验收.md`。
+- 渲染端自身的验收见 [README-验收.md](README-验收.md)：出片、静帧、由清单决定宽高/fps/时长、alpha 验证，保留命令原文与 ffprobe 输出。
+- alpha 链路的证据与生成配方见 [docs/alpha-验证.md](docs/alpha-验证.md)。
+- 并入 text2video 仓库后的搬迁验证（2026-11-03）：在本目录对 `../out/produce_sample.render.json` 出静帧 `--stills 120` 成功（1080×1080、字幕逐字点亮正常）；`node_modules` 随目录同盘搬移后直接可用、无需重装。
+- 另有一次与 `text2video` 真实产物的端到端联调（两条成片、新旧对照图、视频素材/BGM/背景图专项），原始记录保存在作者本机、未随仓库发布。
+- 沿革：本目录原为独立仓库 `remotion-video`，已并入 text2video。

@@ -1,16 +1,88 @@
-# text2video — 文本 → 中间件 → Remotion 成片(一条流水线)
+# text2video：把文案做成带配音、字幕和素材的成片
 
-一条仓库跑完整条流水线:**文本 → 中间件 → 成片**。Python 侧(本项目主体)把纯文本加工成
-**给渲染器消费的中间件**——一条成品音轨、一条**带透明通道的字幕轨**、按时间线预切好的素材片段,
-以及一份声明式的 **render.json** 清单;渲染端的 Remotion 工程(**`renderer/`**,原独立仓库
-`remotion-video` 已并入本仓库)按清单出片,命令是 `text2video render`。
-画面(铺素材 / 画标注框 / 出成片)只由 `renderer/` 负责,Python 侧**不自己合成整片**。
+text2video 把一段文案做成口播视频：输入文字（可选配合素材清单），输出带配音、同步字幕和素材画面的 MP4。它也能按同一份时间线导出竖版、方版等多规格成片、封面图，以及可编辑的外挂字幕（SRT / VTT）。
 
-**ffmpeg 在本项目的定位**:中间件生产器 —— 只负责探测(ffprobe)、裁切转码、BGM 混音、
-把 ASS 烧到透明画布上;不做整片画面合成。
+适合会用命令行、想批量制作口播或字幕视频的开发者、技术创作者，也供需要修改流水线的维护者查阅清单与约束。开始前需要 Python 3.12+、FFmpeg 和 [uv](https://docs.astral.sh/uv/)；只有最后出片（`render`）需要 Node.js。
 
-**两阶段工作流**:先产出一份**人类可读的多轨时间线**(语音 / 字幕 / 素材 / 画面按时间对齐,
-可单独查看),审查确认后再产出中间件。审片在前、产出在后,改稿不必重跑昂贵的合成。
+Python 生产端（`src/text2video/`）把文案加工成供渲染端消费的“中间件”——成品音轨、背景透明的字幕视频（字幕已烧进画面，可直接叠到成片上）、按时间线预裁好的素材片段，以及一份描述各轨道与素材的 `render.json` 清单。仓库内置的 Remotion 渲染端（`renderer/`）再按清单把音轨、字幕、素材和标注叠成成片；画面只由渲染端生成，Python 端不自己合成整片。
+
+FFmpeg 在这里负责生产中间件：探测素材（ffprobe）、裁切转码、把背景音乐（BGM）混进音轨、把带样式的 ASS 字幕烧到透明画布上，不做整片画面合成。工作流先产出人类可读的多轨时间线供你审片，再产出中间件与成片；改稿时不用重跑昂贵的合成。
+
+## 快速开始
+
+以下命令在克隆下来的仓库根目录执行。
+
+### 准备环境
+
+需要 Python 3.12+ 和 FFmpeg。FFmpeg 未安装可用 `winget install Gyan.FFmpeg`，或者用环境变量 `FFMPEG_BIN` 指定路径；它需带 `libvpx-vp9`（透明字幕轨）与 `libass`（烧字幕），并建议 ≥ 6.1（背景音乐混音用到 `amix normalize=0`）。
+
+```bash
+uv sync                    # 安装依赖(edge-tts、pytest)
+uv run text2video doctor   # 自检:ffmpeg/ffprobe/VP9 透明编码/字体/edge-tts/SAPI/缓存/配置
+```
+
+只有 `render` 这一步需要 Node.js（`plan`/`produce`/`cover` 都不需要；本机实测 Node **v24.13.0** 可用）。渲染端依赖不随仓库提交：首次出片前，在 `renderer/` 目录里安装一次（本机实测约 22 s）：
+
+```bash
+cd renderer
+npm ci --registry=https://registry.npmmirror.com
+cd ..
+```
+
+### 从文案到成片
+
+先用仓库自带的示例文案走一遍：
+
+```bash
+uv run text2video plan --file examples/sample.txt --out out/sample
+uv run text2video produce --timeline out/sample.timeline.json
+uv run text2video render --manifest out/sample.render.json --out out/sample.mp4
+```
+
+1. `plan` 离线估算时间轴，把语音、字幕、素材等各轨按时间对齐，输出 `out/sample.timeline.json`、`.timeline.md` 和可视化预览 `out/sample.preview.html`。打开预览审片，确认语音、字幕和素材的时间点。
+2. `produce` 按审好的时间线生成真实配音（文字转语音，TTS）、透明字幕轨、素材片段和 `render.json` 清单；产物都在 `out/` 下。
+3. `render` 按清单出成片，得到 `out/sample.mp4`。
+
+想少敲几条命令，可以用 `make` 把 plan → produce → edit（可选）→ render → deliver 串起来：
+
+```bash
+uv run text2video make --file examples/sample.txt --out out/make_sample --specs landscape,portrait,square --cover-at 1.0
+```
+
+`make` 的完整参数、产物总表和分步关系见[一键: make](#一键make五个阶段串成一条命令)；更细的步骤说明、全部选项和限制见下文对应章节。
+
+## 这份说明怎么读
+
+| 你想做的事 | 先看 |
+| --- | --- |
+| 第一次用，先审片再出片 | [两阶段工作流](#两阶段工作流推荐)、[produce 的产物](#produce-的产物) |
+| 用一条命令出片、顺便导出多规格和封面 | [一键: make](#一键make五个阶段串成一条命令)、[交付: deliver](#交付deliver) |
+| 只把已有清单渲染成 MP4，或导出静帧校对 | [出片: render](#出片render) |
+| 换音色、画幅、字幕样式，或写 `text2video.toml` | [常用选项](#常用选项) |
+| 加素材、背景音乐、标注框 | [素材轨与背景音乐](#素材轨与背景音乐materialsjson) |
+| 剪辑素材、变速、转场、混音 | [剪辑层: edit](#剪辑层edit可选增强层) |
+| 查字段约定、透明字幕原理、旧版迁移或源码分工 | [render.json 字段表](#renderjson-字段表冻结契约-version-1)、[维护者参考](#维护者参考)、[renderer/README.md](renderer/README.md) |
+
+## 项目结构
+
+```text
+text2video/
+  src/text2video/    Python 生产端:plan / produce / edit / render / deliver / make / cover / doctor
+                     (见「文件说明」)
+  tests/             Python 单测(pytest,不联网)
+  renderer/          Remotion 渲染端(原独立仓库 remotion-video 并入):
+                     render.mjs 是出片主入口,Remotion 组件在 renderer/src/
+                     契约、静态资源规则、常见问题、验收记录 → renderer/README.md
+  examples/          示例文案与素材清单
+  out/               产物(中间件 / 时间线 / 静帧,已在 .gitignore)
+```
+
+两侧的唯一接口是 **render.json 清单**:Python 侧只管产出清单与素材文件,渲染端只管按清单出片,
+互不 import、互不修改对方代码。
+
+## 两阶段工作流(推荐)
+
+先产出一份可读的时间线，审片确认后再产出中间件并出片。下面的箭头是整条数据流：
 
 ```mermaid
 flowchart LR
@@ -26,40 +98,6 @@ flowchart LR
   rj --> remo
   remo --> mp4["成片 mp4"]
 ```
-
-## 安装
-
-依赖:Python 3.12+,以及 **FFmpeg**(未安装可 `winget install Gyan.FFmpeg`;或用环境变量
-`FFMPEG_BIN` 指定路径)。ffmpeg 需带 `libvpx-vp9`(透明字幕轨)与 `libass`(烧字幕),
-并建议 ≥ 6.1(BGM 混音用到 `amix normalize=0`)。
-
-```bash
-uv sync                    # 安装依赖(edge-tts、pytest)
-uv run text2video doctor   # 自检:ffmpeg/ffprobe/VP9 透明编码/字体/edge-tts/SAPI/缓存/配置
-```
-
-**出片另需 Node.js**(只需 `render`,plan/produce/cover 都不需要):本机实测 Node **v24.13.0**;
-渲染端依赖已随 `renderer/node_modules` 就位,丢了就在 `renderer/` 里
-`npm ci --registry=https://registry.npmmirror.com` 重建(实测 22 s)。
-
-## 项目结构
-
-```text
-text2video/
-  src/text2video/    Python 生产端:plan / produce / edit / render / deliver / make / cover / doctor
-                     (见「文件说明」)
-  tests/             Python 单测(pytest,不联网)
-  renderer/          Remotion 渲染端(原独立仓库 remotion-video 并入):
-                     render.mjs 是出片主入口,Remotion 组件在 renderer/src/
-                     契约、静态资源规则、本机坑、验收记录 → renderer/README.md
-  examples/          示例文案与素材清单
-  out/               产物(中间件 / 时间线 / 静帧,已在 .gitignore)
-```
-
-两侧的唯一接口是 **render.json 清单**:Python 侧只管产出清单与素材文件,渲染端只管按清单出片,
-互不 import、互不修改对方代码。
-
-## 两阶段工作流(推荐)
 
 ### 阶段 1:plan —— 生成时间线,审片
 
@@ -102,6 +140,8 @@ uv run text2video produce --file examples/sample.txt --out out/sample   # 同上
 ```
 
 ## 一键:make(五个阶段串成一条命令)
+
+带 `--edit` 时，`make` 会多跑一步 edit：先把素材剪成一条无音轨的中间画面流（**mezzanine**），并混出一条含配音、素材原声和背景音乐的**母带**（**mixed**），再交给渲染端。不带 `--edit` 的纯文本路径默认把音轨响度调到平台常用的 **-14 LUFS**（衡量整体响度的单位），即参数表里的 `--loudnorm` 自动打开；带 `--edit` 时改由剪辑层处理响度。
 
 `make` 把 `plan → produce → edit(可选)→ render → deliver` 串起来:它只做**编排与参数传递**,
 每个阶段仍是原来那条子命令(参数同名同义),任一阶段失败立即停止并报出阶段名与可读原因。
@@ -209,7 +249,7 @@ uv run text2video make --file script.txt --edit edit.json --out out/make_edit --
 | `{base}.audio.mp3` | 成品音轨(逐句 TTS 连续合成;**有 BGM 时已按 volume+apad+amix normalize=0 混好**) | Remotion `<Audio>` |
 | `{base}.subs.webm` | **透明字幕轨**:ASS 烧到 alpha 画布,VP9 / `pix_fmt=yuva420p`,画幅与 fps = 输出画幅/fps,帧数 = `durationInFrames` | Remotion `<OffthreadVideo transparent>` |
 | `{base}.material/` | 素材片段:按 timeline 素材段裁好(video 用 trim in/out;image/video 按 crop 像素窗口切→scale 到输出画幅)。video 出 h264 **无音轨** mp4,image 出 png | Remotion 逐段铺满 |
-| `{base}.render.json` | 给 Remotion 的清单(冻结契约 version 1,见下表) | Remotion 读清单 |
+| `{base}.render.json` | 给 Remotion 的清单(冻结的 version 1 契约,字段见[render.json 字段表](#renderjson-字段表冻结契约-version-1)) | Remotion 读清单 |
 | `{base}.ass` | 字幕源文件(纯文本,便于比对/重烧) | 人工核对 |
 | `{base}.srt` / `{base}.vtt` | **外挂字幕**(平台上传用的可编辑字幕,与画面字幕同源同断行;见[字幕外挂](#字幕外挂srt--vtt)) | 平台上传 / 剪辑软件 |
 | `{base}.timeline.json` / `.timeline.md` / `.preview.html` | 真实时间轴版三件套(含逐字轴) | 人工复核 |
@@ -384,6 +424,114 @@ uv run text2video deliver --video out\sample.mp4 --timeline out\sample.timeline.
 - 模糊半径按短边固定(短边 ÷ 40,下限 8),不随内容自适应;
 - `landscape` 没给 `--timeline` 时就是"原样":源如果是方/竖画幅,不会自动变成横幅。
 
+## 常用选项
+
+子命令 `plan` / `produce` / 一键用法共用下列参数(`produce --timeline` 时以 timeline 为准):
+
+| 选项 | 默认 | 说明 |
+| --- | --- | --- |
+| `--file` / `--text` / `--stdin` | 必选其一 | 文本来源 |
+| `--out` | `output` | **产物基名**:产物为 `{基名}.render.json` / `.audio.mp3` / `.subs.webm` / `.material/` 等 |
+| `--materials JSON` | 无 | 素材清单(素材轨 + BGM,见下文) |
+| `--voice` | `zh-CN-XiaoxiaoNeural` | 音色(`--list-voices` 查看,如 `zh-CN-YunxiNeural` 男声) |
+| `--rate` `--volume` `--pitch` | `+0` `+0` `+0Hz` | 语速 / 音量 / 音调 |
+| `--style karaoke or scroll` | `karaoke` | 字幕样式:逐字点亮 / 整段上滚 |
+| `--landscape` / `--portrait` / `--square` | `square` | 画幅预设 16:9(1920x1080)/ 9:16(1080x1920)/ 1:1(1080x1080);显式 `--width/--height` 优先 |
+| `--width` `--height` | 按预设 | 画幅(px) |
+| `--fps` | `60` | 帧率(写进清单;字幕轨与素材 mp4 都按此帧率规整) |
+| `--transition SEC` | `0` | 素材段淡入淡出时长(写进清单 `fade`,每段内部钳到段长一半;0=硬切) |
+| `--bg-color RRGGBB` | `1B1B2A` | 纯色背景(清单 `background.color`,不带 0x) |
+| `--bg-image path` | 无 | 背景图(清单给绝对路径,由消费端铺满) |
+| `--font` `--font-size` | 自动 / 短边÷20 | 字体家族;字号默认=画面短边÷20 向下取整(1080²→54px) |
+| `--highlight-color` `--dim-color` | `0xFFFFFF` `0x9A9A9A` | 已念 / 未念颜色 |
+| `--margin-v` `--outline` `--shadow` `--box` | 140 / 3 / 1 / 关 | 字幕距底、描边、阴影、半透明底色框 |
+| `--max-chars` | 自动 | 一行最多中文数 |
+| `--crf` `--preset` | `23` / `medium` | **素材视频中间件**的 x264 参数 |
+| `--audio-bitrate` | `192k` | 成品音轨 mp3 码率 |
+| `--tts-backend edge or sapi or auto` | `auto` | 语音引擎:edge=联网 edge-tts;sapi=Windows 本地语音(离线,逐字轴近似);auto=优先 edge,失败回退 sapi |
+| `--tts-cache-dir PATH` | `%LOCALAPPDATA%\text2video\tts_cache` | TTS 缓存目录(同参数只联网一次) |
+| `--no-tts-cache` | 关 | 禁用 TTS 缓存 |
+| `--config PATH` | 无 | TOML 配置文件(默认查找当前目录 `text2video.toml`) |
+
+`plan` 专用:`--real`(联网真实时间轴)。
+`produce` 专用:`--timeline XXX.json`(与 `--text/--file` 二选一)、`--force`(忽略自检强制产出)。
+`edit` 专用:`--timeline` / `--edit`(都必填)/ `--out`(基名)/ `--force`(允许覆盖产物),
+见[剪辑层:edit](#剪辑层edit可选增强层)。
+`render` 专用:`--manifest`(必填)/ `--out` / `--stills` / `--stills-dir`,见[出片:render](#出片render);
+它不参与 `text2video.toml` 合并(路径参数,不是排版参数)。
+
+### 配置文件(text2video.toml)
+
+把常用参数写进 TOML(键与 CLI 参数同名,下划线式),命令行显式参数优先:
+
+```toml
+[text2video]
+voice = "zh-CN-XiaoxiaoNeural"
+bg_color = "1B1B2A"
+width = 1920
+height = 1080
+transition = 0.3
+tts_backend = "auto"
+```
+
+默认读取当前目录 `text2video.toml`;`--config PATH` 显式指定。
+
+### 封面图(text2video cover)
+
+封面仍是**单帧 PNG**(画面交给 Remotion 后,封面仍由本项目出图,做片头/封面图用):
+
+```bash
+uv run text2video cover --timeline out/sample.timeline.json --title "标题" --subtitle "副标题" --out out/sample_cover.png
+uv run text2video cover --text "文案……" --title "标题" --landscape --out out/cover.png
+```
+
+### 环境诊断(text2video doctor)
+
+```bash
+uv run text2video doctor            # ffmpeg/ffprobe/VP9 透明编码/字体/edge-tts/SAPI/缓存目录/配置
+uv run text2video doctor --online   # 额外测 edge-tts 网络连通
+```
+
+## 素材轨与背景音乐(materials.json)
+
+`plan` / `produce` 加 `--materials materials.json`,即可按段落覆盖视频/图片素材并混入
+背景音乐(示例见 `examples/materials.sample.json`,素材路径相对该文件所在目录):
+
+```json
+{
+  "assets": [
+    {"id": "clip",  "path": "clips/intro.mp4", "type": "video"},
+    {"id": "pic",   "path": "images/bg.png",   "type": "image"},
+    {"id": "music", "path": "audio/bgm.mp3",   "type": "audio"}
+  ],
+  "material": [
+    {"start": 0.0, "end": 3.0, "asset": "clip", "in": 5.0, "out": 8.0,
+     "crop": {"x": 0.5, "y": 0.0}},
+    {"start": 3.0, "end": 8.0, "asset": "pic"}
+  ],
+  "bgm": {"asset": "music", "volume": 0.3},
+  "annotations": [
+    {"start": 4.0, "end": 7.0, "x": 0.1, "y": 0.2, "w": 0.5, "h": 0.4,
+     "color": "0xFFFFFF"}
+  ]
+}
+```
+
+- `material` 段:在时间线 `start..end` 区间铺满画幅;视频段用 `in/out` 指明素材内裁剪区间
+  (**裁剪长度须与区间长度一致**,容差 0.1s),图片段无需 `in/out`;未覆盖区间露出背景。
+- **画面裁剪**(`crop`,图片/视频均可,可选):`{"x", "y"}` 是"cover 满幅 + 单轴滑动"的窗口位置。
+  素材等比放大到一条边贴满画幅(无黑边),窗口比例恒等于画幅;`x`/`y`(0~1,默认 0.5 居中)
+  只在素材**多出来的那条轴**上滑动(素材更宽 → `x` 左右滑;更高 → `y` 上下滑)。
+  中间件按这个窗口**切好再放大到画幅**,所以消费端不需要 crop。旧版 `zoom` 已移除,出现即报错。
+- **审片标注窗口**:`plan` 会对带 crop 的素材探测分辨率,把窗口相对素材的几何
+  (`data.frame`)写进时间线,`preview.html` 在素材缩略图上用红框标出实际取用区。
+- **画面标注框**(`annotations`,可选):落到清单 `annotations`,由消费端画框(旧版用 ffmpeg
+  `drawbox` 6px 描边,层级在字幕之下)。
+- `bgm`:音频素材低音量垫底(默认 0.25),产出时**预混进成品音轨**(需要 ffmpeg ≥ 6.1,
+  `amix normalize=0` 避免配音被音量归一化削弱)。
+- 素材段窗口按**绝对秒数**铺在时间线上,**不随 TTS 真实时长伸缩**:估算轴短于真实轴时素材
+  覆盖开头、尾部露出背景属正常;真实轴显著短于估算时(超过自检容差)产出会被拒绝。
+
 ## 剪辑层:edit(可选增强层)
 
 produce 只管"文本 → 配音 / 字幕轨 / 素材片段";**素材内部的剪辑点**(从第几秒取到第几秒、
@@ -528,7 +676,34 @@ edit **只改两处**,其余字段一字不动(仍由 timeline 决定):
   (便于排查),不会自动删文件。
 - `--force` 在 edit 里是"允许覆盖产物",与 produce 的"忽略自检"不是一回事。
 
-## 透明字幕轨(subs.webm)的编码与透明通道约定
+## 已知说明
+
+- **TTS 缓存**:同参数(文本+音色+语速音量音调)合成结果缓存于
+  `%LOCALAPPDATA%\text2video\tts_cache`(可 `--tts-cache-dir` 改、`--no-tts-cache` 关);
+  命中时 produce 跳过联网合成。edge-tts 版本变化不影响命中(缓存不掺版本),
+  但 **edge-tts 必须 ≥ 7.3.1**(更早版本对微软接口一律 403)。
+- **网络重试**:edge-tts 合成失败自动重试(最多 3 次,间隔 1s/2s);`--tts-backend auto`
+  在第 3 次失败后回退本地 SAPI 并告警,`edge` 时直接抛出。
+- **SAPI 本地语音**(`--tts-backend sapi`):走 Windows System.Speech,零新增依赖、完全离线;
+  逐字轴精度依赖系统语音包,实测 Huihui Desktop 的事件不可靠时会自动降级为
+  "估算轴 × 实测时长"缩放(逐字点亮为近似)。建议只作断网兜底。
+- **音轨规格**:edge-tts 的 mp3 原样保留(实测 24 kHz 单声道),BGM 混音/转码后仍是 mp3;
+  消费端不要再做二次混音。
+- **字幕字体**:默认用系统中文字体(Windows 为"微软雅黑");烧字幕时把字体文件复制到输出
+  目录下的临时子目录(`{base}.fonts/`)供 libass 加载,用完即删。Linux/macOS 上优先
+  `Noto Sans CJK`,找不到时回退系统默认并告警。
+- **字幕样式**:默认白字 + 黑色描边(3px)+ 1px 深投影,无背景框;`--box` 加半透明底框。
+  逐字点亮来自 edge-tts 的 WordBoundary:中文实测**单字级**,英文为单词级。
+- **scroll 走字幕**:ffmpeg 集成的 libass 对屏幕外 `\move`/深负偏移有缺陷,改为逐行 `\pos`
+  分片模拟匀速滚动(视觉等价);字幕轨同样按此烧制。
+- **估算 vs 真实**:估算轴按语速均分 token,实测比真实轴整体偏慢约 1s(中文含句间停顿);
+  审布局/总时长随之留有余量,最终对齐以 produce 的真实轴为准。
+
+## 维护者参考
+
+以下内容主要供修改渲染链路、排查透明字幕或从旧版迁移的维护者查阅；只做出片的话可以先跳过。
+
+### 透明字幕轨(subs.webm)的编码与透明通道约定
 
 透明底三步**缺一不可**(缺任一步 alpha 恒为 255,叠上去就是一块黑):
 
@@ -579,115 +754,7 @@ ffmpeg -y -ss 2.0 -c:v libvpx-vp9 -i out/sample.subs.webm \
 - 文件名(含基名与素材 id)请避开 `#`、`?`、`&` —— 部分消费端用 `staticFile()` 时会
   二次 URL 编码;素材 id 里的这些字符在中间件命名时已被替换成 `_`。
 
-## 常用选项
-
-子命令 `plan` / `produce` / 一键用法共用下列参数(`produce --timeline` 时以 timeline 为准):
-
-| 选项 | 默认 | 说明 |
-| --- | --- | --- |
-| `--file` / `--text` / `--stdin` | 必选其一 | 文本来源 |
-| `--out` | `output` | **产物基名**:产物为 `{基名}.render.json` / `.audio.mp3` / `.subs.webm` / `.material/` 等 |
-| `--materials JSON` | 无 | 素材清单(素材轨 + BGM,见下文) |
-| `--voice` | `zh-CN-XiaoxiaoNeural` | 音色(`--list-voices` 查看,如 `zh-CN-YunxiNeural` 男声) |
-| `--rate` `--volume` `--pitch` | `+0` `+0` `+0Hz` | 语速 / 音量 / 音调 |
-| `--style karaoke or scroll` | `karaoke` | 字幕样式:逐字点亮 / 整段上滚 |
-| `--landscape` / `--portrait` / `--square` | `square` | 画幅预设 16:9(1920x1080)/ 9:16(1080x1920)/ 1:1(1080x1080);显式 `--width/--height` 优先 |
-| `--width` `--height` | 按预设 | 画幅(px) |
-| `--fps` | `60` | 帧率(写进清单;字幕轨与素材 mp4 都按此帧率规整) |
-| `--transition SEC` | `0` | 素材段淡入淡出时长(写进清单 `fade`,每段内部钳到段长一半;0=硬切) |
-| `--bg-color RRGGBB` | `1B1B2A` | 纯色背景(清单 `background.color`,不带 0x) |
-| `--bg-image path` | 无 | 背景图(清单给绝对路径,由消费端铺满) |
-| `--font` `--font-size` | 自动 / 短边÷20 | 字体家族;字号默认=画面短边÷20 向下取整(1080²→54px) |
-| `--highlight-color` `--dim-color` | `0xFFFFFF` `0x9A9A9A` | 已念 / 未念颜色 |
-| `--margin-v` `--outline` `--shadow` `--box` | 140 / 3 / 1 / 关 | 字幕距底、描边、阴影、半透明底色框 |
-| `--max-chars` | 自动 | 一行最多中文数 |
-| `--crf` `--preset` | `23` / `medium` | **素材视频中间件**的 x264 参数 |
-| `--audio-bitrate` | `192k` | 成品音轨 mp3 码率 |
-| `--tts-backend edge or sapi or auto` | `auto` | 语音引擎:edge=联网 edge-tts;sapi=Windows 本地语音(离线,逐字轴近似);auto=优先 edge,失败回退 sapi |
-| `--tts-cache-dir PATH` | `%LOCALAPPDATA%\text2video\tts_cache` | TTS 缓存目录(同参数只联网一次) |
-| `--no-tts-cache` | 关 | 禁用 TTS 缓存 |
-| `--config PATH` | 无 | TOML 配置文件(默认查找当前目录 `text2video.toml`) |
-
-`plan` 专用:`--real`(联网真实时间轴)。
-`produce` 专用:`--timeline XXX.json`(与 `--text/--file` 二选一)、`--force`(忽略自检强制产出)。
-`edit` 专用:`--timeline` / `--edit`(都必填)/ `--out`(基名)/ `--force`(允许覆盖产物),
-见[剪辑层:edit](#剪辑层edit可选增强层)。
-`render` 专用:`--manifest`(必填)/ `--out` / `--stills` / `--stills-dir`,见[出片:render](#出片render);
-它不参与 `text2video.toml` 合并(路径参数,不是排版参数)。
-
-### 配置文件(text2video.toml)
-
-把常用参数写进 TOML(键与 CLI 参数同名,下划线式),命令行显式参数优先:
-
-```toml
-[text2video]
-voice = "zh-CN-XiaoxiaoNeural"
-bg_color = "1B1B2A"
-width = 1920
-height = 1080
-transition = 0.3
-tts_backend = "auto"
-```
-
-默认读取当前目录 `text2video.toml`;`--config PATH` 显式指定。
-
-### 封面图(text2video cover)
-
-封面仍是**单帧 PNG**(画面交给 Remotion 后,封面仍由本项目出图,做片头/封面图用):
-
-```bash
-uv run text2video cover --timeline out/sample.timeline.json --title "标题" --subtitle "副标题" --out out/sample_cover.png
-uv run text2video cover --text "文案……" --title "标题" --landscape --out out/cover.png
-```
-
-### 环境诊断(text2video doctor)
-
-```bash
-uv run text2video doctor            # ffmpeg/ffprobe/VP9 透明编码/字体/edge-tts/SAPI/缓存目录/配置
-uv run text2video doctor --online   # 额外测 edge-tts 网络连通
-```
-
-## 素材轨与背景音乐(materials.json)
-
-`plan` / `produce` 加 `--materials materials.json`,即可按段落覆盖视频/图片素材并混入
-背景音乐(示例见 `examples/materials.sample.json`,素材路径相对该文件所在目录):
-
-```json
-{
-  "assets": [
-    {"id": "clip",  "path": "clips/intro.mp4", "type": "video"},
-    {"id": "pic",   "path": "images/bg.png",   "type": "image"},
-    {"id": "music", "path": "audio/bgm.mp3",   "type": "audio"}
-  ],
-  "material": [
-    {"start": 0.0, "end": 3.0, "asset": "clip", "in": 5.0, "out": 8.0,
-     "crop": {"x": 0.5, "y": 0.0}},
-    {"start": 3.0, "end": 8.0, "asset": "pic"}
-  ],
-  "bgm": {"asset": "music", "volume": 0.3},
-  "annotations": [
-    {"start": 4.0, "end": 7.0, "x": 0.1, "y": 0.2, "w": 0.5, "h": 0.4,
-     "color": "0xFFFFFF"}
-  ]
-}
-```
-
-- `material` 段:在时间线 `start..end` 区间铺满画幅;视频段用 `in/out` 指明素材内裁剪区间
-  (**裁剪长度须与区间长度一致**,容差 0.1s),图片段无需 `in/out`;未覆盖区间露出背景。
-- **画面裁剪**(`crop`,图片/视频均可,可选):`{"x", "y"}` 是"cover 满幅 + 单轴滑动"的窗口位置。
-  素材等比放大到一条边贴满画幅(无黑边),窗口比例恒等于画幅;`x`/`y`(0~1,默认 0.5 居中)
-  只在素材**多出来的那条轴**上滑动(素材更宽 → `x` 左右滑;更高 → `y` 上下滑)。
-  中间件按这个窗口**切好再放大到画幅**,所以消费端不需要 crop。旧版 `zoom` 已移除,出现即报错。
-- **审片标注窗口**:`plan` 会对带 crop 的素材探测分辨率,把窗口相对素材的几何
-  (`data.frame`)写进时间线,`preview.html` 在素材缩略图上用红框标出实际取用区。
-- **画面标注框**(`annotations`,可选):落到清单 `annotations`,由消费端画框(旧版用 ffmpeg
-  `drawbox` 6px 描边,层级在字幕之下)。
-- `bgm`:音频素材低音量垫底(默认 0.25),产出时**预混进成品音轨**(需要 ffmpeg ≥ 6.1,
-  `amix normalize=0` 避免配音被音量归一化削弱)。
-- 素材段窗口按**绝对秒数**铺在时间线上,**不随 TTS 真实时长伸缩**:估算轴短于真实轴时素材
-  覆盖开头、尾部露出背景属正常;真实轴显著短于估算时(超过自检容差)产出会被拒绝。
-
-## 时间线中间产物(timeline.json,version 5)
+### 时间线中间产物(timeline.json,version 5)
 
 ```text
 out/sample.timeline.json     # 单一事实源:meta + 源文本 + 多轨 + 素材库 + 标注框 + 自检结果
@@ -695,11 +762,11 @@ out/sample.timeline.md       # 文本分镜表:元信息 / 素材库 / 自检 / 
 out/sample.preview.html      # 自包含单文件多轨时间线浏览器(零依赖,双击即开)
 ```
 
-### schema v5
+#### schema v5
 
 | 键 | 类型 | 说明 |
 | --- | --- | --- |
-| `version` | int | 当前 `5`。v2 加 assets/bgm/material 轨;v3 素材段可带 `crop`;v4 去掉 `crop.zoom` 改 cover+单轴滑动、素材段加 `frame`、顶层加 `annotations`;**v5 语音段 `data.words` 内嵌逐字轴** |
+| `version` | int | 当前 `5`；表示语音段 `data.words` 内嵌逐字轴 |
 | `meta` | object | 排版/编码参数(voice / rate / volume / pitch / width / height / fps / transition / tts_backend / bg_color / bg_image / style / font / font_size / max_chars / highlight_color / dim_color / outline / shadow / margin_v / box / crf / preset / audio_bitrate / timing_mode) |
 | `text` | string | 源文案(含换行);分句由 `split_sentences` 现算 |
 | `duration` | float | 总时长(秒,round 3);produce 后 = 成品音轨实测时长 |
@@ -714,10 +781,12 @@ out/sample.preview.html      # 自包含单文件多轨时间线浏览器(零依
 | `annotations[]` | array | `[{start,end,x,y,w,h,color?}]`(比例 0~1 + `0xRRGGBB`) |
 | `checks[]` | array of string | 一致性自检错误消息;空数组 = 全绿(产出放行依据) |
 
+版本沿革：v2 加 assets/bgm/material 轨；v3 素材段可带 `crop`；v4 去掉 `crop.zoom`、改 cover+单轴滑动、素材段加 `frame`、顶层加 `annotations`；v5 语音段 `data.words` 内嵌逐字轴。
+
 **向后兼容**:v2/v4 档可直接读(逐字轴为空,校验自动跳过),`produce` 会按 v5 重写成真实轴版本。
 所有时间在 JSON 里统一 round 3;浮点噪声不会漏进清单。
 
-## 旧 `render`(ffmpeg 整片合成)已移除(迁移对照)
+### 旧 `render`(ffmpeg 整片合成)已移除(迁移对照)
 
 旧的 `render` 子命令(ffmpeg 直接合成整片)已删除:**Python 侧不再产出 mp4**,`--split-tracks`
 (纯画面/纯音频)与 `--skip-intermediate` 一并移除。**名字被复用了**:现在的 `text2video render`
@@ -732,7 +801,7 @@ out/sample.preview.html      # 自包含单文件多轨时间线浏览器(零依
 | `--split-tracks` | 音轨/字幕轨本就是独立产物,不需要分离 |
 | `--skip-intermediate` | 中间件(含 .ass)都是交付物,不再删除 |
 
-## 文件说明
+### 文件说明
 
 ```text
 src/text2video/
@@ -761,28 +830,5 @@ tests/          # subs/timeline/report/compose/produce/edit/config/cover/doctor/
 examples/sample.txt               # 示例文案
 examples/materials.sample.json    # 素材清单模板(素材轨 + BGM)
 renderer/                         # Remotion 渲染端(原独立仓库并入):render.mjs + 组件 + 样例
-                                  # 契约/静态资源规则/本机坑/验收 → renderer/README.md
+                                  # 契约/静态资源规则/常见问题/验收 → renderer/README.md
 ```
-
-## 已知说明
-
-- **TTS 缓存**:同参数(文本+音色+语速音量音调)合成结果缓存于
-  `%LOCALAPPDATA%\text2video\tts_cache`(可 `--tts-cache-dir` 改、`--no-tts-cache` 关);
-  命中时 produce 跳过联网合成。edge-tts 版本变化不影响命中(缓存不掺版本),
-  但 **edge-tts 必须 ≥ 7.3.1**(更早版本对微软接口一律 403)。
-- **网络重试**:edge-tts 合成失败自动重试(最多 3 次,间隔 1s/2s);`--tts-backend auto`
-  在第 3 次失败后回退本地 SAPI 并告警,`edge` 时直接抛出。
-- **SAPI 本地语音**(`--tts-backend sapi`):走 Windows System.Speech,零新增依赖、完全离线;
-  逐字轴精度依赖系统语音包,实测 Huihui Desktop 的事件不可靠时会自动降级为
-  "估算轴 × 实测时长"缩放(逐字点亮为近似)。建议只作断网兜底。
-- **音轨规格**:edge-tts 的 mp3 原样保留(实测 24 kHz 单声道),BGM 混音/转码后仍是 mp3;
-  消费端不要再做二次混音。
-- **字幕字体**:默认用系统中文字体(Windows 为"微软雅黑");烧字幕时把字体文件复制到输出
-  目录下的临时子目录(`{base}.fonts/`)供 libass 加载,用完即删。Linux/macOS 上优先
-  `Noto Sans CJK`,找不到时回退系统默认并告警。
-- **字幕样式**:默认白字 + 黑色描边(3px)+ 1px 深投影,无背景框;`--box` 加半透明底框。
-  逐字点亮来自 edge-tts 的 WordBoundary:中文实测**单字级**,英文为单词级。
-- **scroll 走字幕**:ffmpeg 集成的 libass 对屏幕外 `\move`/深负偏移有缺陷,改为逐行 `\pos`
-  分片模拟匀速滚动(视觉等价);字幕轨同样按此烧制。
-- **估算 vs 真实**:估算轴按语速均分 token,实测比真实轴整体偏慢约 1s(中文含句间停顿);
-  审布局/总时长随之留有余量,最终对齐以 produce 的真实轴为准。
